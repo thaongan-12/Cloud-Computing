@@ -1,0 +1,337 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Lab01 - WordPress on AWS in one command (based on "Amazon Web Services in Action", 3rd ed.).
+  Creates a VPC, an Application Load Balancer, a MySQL database (RDS), a network file system (EFS),
+  security groups and two EC2 web servers (Apache + PHP) that mount EFS, download WordPress,
+  configure it to use RDS and install it automatically.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  BlogTitle:
+    Type: String
+    Default: Lab01 WordPress
+    Description: Title of the WordPress site.
+  AdminUser:
+    Type: String
+    Default: wpadmin
+    AllowedPattern: '[a-zA-Z0-9_]{3,32}'
+    Description: WordPress admin user name.
+  AdminEmail:
+    Type: String
+    Default: admin@example.com
+    Description: WordPress admin e-mail (no mail is sent).
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t2.micro]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ---------------------------------------------------------------- Network
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true   # required for EFS mount target DNS names
+      Tags: [{Key: Name, Value: !Sub '${AWS::StackName}-vpc'}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${AWS::StackName}-public-a'}]
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub '${AWS::StackName}-public-b'}]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  SubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref RouteTable
+  SubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref RouteTable
+
+  # ---------------------------------------------------------------- Firewall rules (security groups)
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - HTTP from the internet (public website)
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web servers - HTTP only from the ALB (no SSH, use Session Manager)
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup}
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS MySQL - only from web servers
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref WebServerSecurityGroup}
+  EFSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EFS NFS - only from web servers
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref WebServerSecurityGroup}
+
+  # ---------------------------------------------------------------- Secrets (no passwords in the template)
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub '${AWS::StackName} RDS master password'
+      GenerateSecretString:
+        PasswordLength: 24
+        ExcludePunctuation: true
+  AdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub '${AWS::StackName} WordPress admin password'
+      GenerateSecretString:
+        PasswordLength: 20
+        ExcludePunctuation: true
+
+  # ---------------------------------------------------------------- MySQL database (RDS)
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: WordPress DB subnets
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete          # lab: remove everything (no final snapshot) on delete-stack
+    UpdateReplacePolicy: Delete
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lab environment; single-AZ free-tier class to keep cost low.
+    Properties:
+      Engine: mysql
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: '20'
+      StorageType: gp2
+      StorageEncrypted: true
+      DBName: wordpress
+      MasterUsername: wpdbadmin
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DatabaseSecret}}}'
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups: [!Ref DatabaseSecurityGroup]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+
+  # ---------------------------------------------------------------- Network file system (EFS)
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      FileSystemTags: [{Key: Name, Value: !Sub '${AWS::StackName}-wordpress'}]
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Ref SubnetA
+      SecurityGroups: [!Ref EFSSecurityGroup]
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Ref SubnetB
+      SecurityGroups: [!Ref EFSSecurityGroup]
+
+  # ---------------------------------------------------------------- Load balancer (ELB / ALB)
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /
+      Matcher: {HttpCode: '200-399'}
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # ---------------------------------------------------------------- Web servers (2 x EC2)
+  WebServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: read-wordpress-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref DatabaseSecret, !Ref AdminSecret]
+  WebServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WebServerRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: {Arn: !GetAtt WebServerInstanceProfile.Arn}
+        SecurityGroupIds: [!Ref WebServerSecurityGroup]
+        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: !Sub '${AWS::StackName}-web'}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            exec > >(tee /var/log/user-data.log) 2>&1
+            set -euxo pipefail
+            export HOME=/root
+            signal() { /opt/aws/bin/cfn-signal -e "$1" --stack ${AWS::StackName} --resource WebServerGroup --region ${AWS::Region} || true; }
+            trap 'signal 1' ERR
+
+            # 1) Install Apache, PHP, EFS utils, cfn helper scripts
+            dnf install -y httpd php php-fpm php-mysqlnd php-gd php-mbstring php-xml php-intl php-zip amazon-efs-utils aws-cfn-bootstrap
+
+            # 2) Mount the network file system (EFS) on the web root
+            mkdir -p /var/www/html
+            echo "${FileSystem}:/ /var/www/html efs _netdev,tls 0 0" >> /etc/fstab
+            for i in $(seq 1 30); do mount -a -t efs && mountpoint -q /var/www/html && break; sleep 10; done
+            mountpoint -q /var/www/html
+
+            # 3) WP-CLI (needs more than PHP's default 128M to extract WordPress)
+            curl -sSfL -o /usr/local/bin/wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+            printf '#!/bin/sh\nexec php -d memory_limit=512M /usr/local/bin/wp-cli.phar "$@"\n' > /usr/local/bin/wp
+            chmod +x /usr/local/bin/wp
+
+            set +x   # do not write passwords to the log
+            DB_PASS=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${DatabaseSecret} --query SecretString --output text)
+            ADMIN_PASS=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${AdminSecret} --query SecretString --output text)
+
+            # 4) Download latest WordPress, configure it for RDS, install it.
+            #    EFS is shared, so only the first server does this (file lock on EFS).
+            cd /var/www/html
+            (
+              flock -x 9
+              if [ ! -f wp-config.php ]; then
+                wp core download --allow-root --force
+                wp config create --allow-root --skip-check \
+                  --dbname=wordpress --dbuser=wpdbadmin --dbpass="$DB_PASS" \
+                  --dbhost=${Database.Endpoint.Address}
+                wp core install --allow-root --skip-email \
+                  --url="http://${LoadBalancer.DNSName}" --title="${BlogTitle}" \
+                  --admin_user="${AdminUser}" --admin_password="$ADMIN_PASS" --admin_email="${AdminEmail}"
+              fi
+            ) 9>/var/www/html/.wp-setup.lock
+            unset DB_PASS ADMIN_PASS
+            set -x
+            chown -R apache:apache /var/www/html
+
+            # 5) Start the web server
+            systemctl enable --now php-fpm httpd
+            for i in $(seq 1 12); do curl -sf -o /dev/null http://localhost/ && break; sleep 5; done
+            curl -sf -o /dev/null http://localhost/
+
+            signal 0
+
+  WebServerGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [MountTargetA, MountTargetB, DefaultRoute, Listener]
+    CreationPolicy:
+      ResourceSignal: {Count: 2, Timeout: PT20M}   # stack finishes only when WordPress is installed on both VMs
+    Properties:
+      MinSize: '2'
+      MaxSize: '2'
+      DesiredCapacity: '2'
+      VPCZoneIdentifier: [!Ref SubnetA, !Ref SubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 900
+
+Outputs:
+  URL:
+    Description: Open this URL to access WordPress
+    Value: !Sub 'http://${LoadBalancer.DNSName}'
+  AdminURL:
+    Value: !Sub 'http://${LoadBalancer.DNSName}/wp-admin/'
+  AdminUser:
+    Value: !Ref AdminUser
+  AdminPasswordSecret:
+    Description: Get the admin password with - aws secretsmanager get-secret-value --secret-id <this> --query SecretString --output text
+    Value: !Ref AdminSecret
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  FileSystemId:
+    Value: !Ref FileSystem
